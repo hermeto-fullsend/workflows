@@ -57,6 +57,8 @@ jobs:
 
           default_branch="$(git branch --show-current)"
 
+          echo "old_main=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
           if git rebase "upstream/${default_branch}"; then
             echo "rebase=success" >> "$GITHUB_OUTPUT"
           else
@@ -70,6 +72,78 @@ jobs:
         run: |
           default_branch="$(git branch --show-current)"
           git push origin "$default_branch" --force-with-lease
+
+      # Rebasing main rewrites the fork-only commits, so every open PR would
+      # keep stale copies of them. The callers' fullsend shim skips
+      # synchronize events sent by this app, so these pushes do not re-run
+      # review, while CI checks still run on the new heads.
+      - name: Rebase open PRs onto the synced branch
+        if: steps.rebase_attempt.outputs.rebase == 'success'
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          OLD_MAIN: ${{ steps.rebase_attempt.outputs.old_main }}
+        run: |
+          default_branch="$(git branch --show-current)"
+          new_main="$(git rev-parse HEAD)"
+          marker="<!-- sync-upstream:manual-rebase -->"
+
+          if [[ "$OLD_MAIN" == "$new_main" ]]; then
+            echo "Nothing new upstream, no PR needs a rebase"
+            exit 0
+          fi
+
+          # Ask once per PR, not on every daily sync.
+          ask_manual_rebase() {
+            local number="$1" reason="$2"
+            if gh pr view "$number" --json comments --jq '.comments[].body' | grep -qF "$marker"; then
+              return 0
+            fi
+            gh pr comment "$number" --body "${marker}
+          ${reason} The fork's \`${default_branch}\` was rebased onto upstream, so this PR still carries the old copies of the fork's own commits. Please rebase it:
+
+          \`\`\`
+          git fetch origin
+          git rebase --onto origin/${default_branch} ${OLD_MAIN}
+          \`\`\`" || echo "::warning::Could not comment on PR #${number}"
+          }
+
+          mapfile -t prs < <(gh pr list --state open --base "$default_branch" --limit 200 \
+            --json number,headRefName,isCrossRepository \
+            --jq '.[] | "\(.number) \(.isCrossRepository) \(.headRefName)"')
+
+          for pr in "${prs[@]}"; do
+            read -r number cross branch <<< "$pr"
+
+            if [[ "$cross" == "true" ]]; then
+              ask_manual_rebase "$number" "This job cannot push to branches in other forks."
+              continue
+            fi
+
+            if ! git fetch origin "$branch" || ! git switch -C "$branch" "origin/$branch"; then
+              echo "::warning::Could not check out PR #${number} (${branch})"
+              continue
+            fi
+
+            # --onto drops exactly the old fork commits. A branch that missed
+            # earlier syncs does not contain OLD_MAIN, so fall back to a plain
+            # rebase, which drops commits whose patch is already upstream.
+            if git merge-base --is-ancestor "$OLD_MAIN" HEAD; then
+              rebase_cmd=(git rebase --onto "$new_main" "$OLD_MAIN")
+            else
+              rebase_cmd=(git rebase "$new_main")
+            fi
+
+            if "${rebase_cmd[@]}"; then
+              git push origin "$branch" --force-with-lease \
+                || echo "::warning::Could not push the rebased PR #${number} (${branch})"
+            else
+              git rebase --abort
+              ask_manual_rebase "$number" "Rebasing this PR automatically ran into conflicts."
+            fi
+          done
+
+          git switch "$default_branch"
 
       - name: Create a PR for conflict resolution
         if: steps.rebase_attempt.outputs.rebase != 'success'
