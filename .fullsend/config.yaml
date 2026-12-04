@@ -4,18 +4,30 @@
 # This file configures fullsend for per-repo installation mode.
 # See https://fullsend.sh/docs/guides/infrastructure/layered-config-reference
 version: "1"
-# Decision stages (triage, prioritize, review, retro) stay on the stable
-# Claude Code runtime, where the fleet's `opus` alias is Claude Opus 5.5 on
-# Vertex. Work-execution agents run GPT, which needs the pi runtime; their
-# sub-agents are pinned too, since pi resolves Claude aliases to Vertex.
 agents:
     - name: code
-      runtime: pi
-      model: openai/gpt-5.6-luna
-      subagents:
-        default: openai/gpt-5.6-luna
+      runtime: claude
+      model: opus
     - name: fix
+      model: sonnet
+    - name: prioritize
       runtime: pi
-      model: openai/gpt-5.6-luna
+      model: google-vertex/gemini-3.8-flash
+    - name: review
+      runtime: pi
+      model: sonnet
       subagents:
-        default: openai/gpt-5.6-luna
+        challenger: opus
+        correctness: openai/gpt-6.1-sol
+        docs-currency: google-vertex/gemini-3.8-flash
+        intent-coherence: google-vertex/gemini-3.8-flash
+        risk-assessment: google-vertex/gemini-3.8-flash
+        security: openai/gpt-6.1-sol
+        style-conventions: google-vertex/gemini-3.8-flash
+    # Retro stays installed but disabled while duplicate findings are
+    # reduced (fullsend-ai/agents#198, fullsend-ai/fullsend#7805).
+    - name: retro
+      model: sonnet
+      enabled: false
+    - name: triage
+      model: sonnet
